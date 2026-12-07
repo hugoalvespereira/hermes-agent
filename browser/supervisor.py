@@ -24,7 +24,7 @@ from browser.supervisor_dialogs import (
     DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, RECENT_DIALOGS_MAX, _VALID_POLICIES, DialogRecord,
     DialogSupervisionMixin, PendingDialog,
 )
-from browser.supervisor_frames import FrameInfo, FrameTrackingMixin
+from browser.supervisor_frames import FrameInfo, FrameTarget, FrameTrackingMixin
 
 # ``websockets`` costs ~22 ms at import and is only needed once a supervisor connects.
 if TYPE_CHECKING:
@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 # once its process exits; leave enough room for the former without leaking a
 # supervisor thread and warnings forever for the latter.
 MAX_POST_ATTACH_RECONNECT_FAILURES = 5
+# A background tab answers browser-side CDP commands but may never answer Page.enable; past this
+# bound start() proceeds without waiting for the initial page's setup (it still completes if the tab answers).
+INITIAL_PAGE_SETUP_TIMEOUT_S = 10.0
 
 
 def _redact_cdp_error_text(exc: object) -> str:
@@ -52,6 +55,12 @@ def _redact_cdp_error_text(exc: object) -> str:
         return redact_cdp_url(str(exc))
     except Exception:
         return "<error redacted>"
+
+
+def _log_late_setup(setup: asyncio.Future) -> None:
+    """Retrieve the outcome of an initial-page setup that outlived ``start()``."""
+    if not setup.cancelled() and (exc := setup.exception()):
+        logger.debug("CDP supervisor: initial page setup failed: %s", exc)
 
 
 class _LoopUnavailable(RuntimeError):
@@ -219,12 +228,14 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             return _err(e)
         return {"ok": True, "dialog": dialog.to_dict()}
 
-    def evaluate_runtime(self, expression: str, *, return_by_value: bool = True,
+    def evaluate_runtime(self, expression: str, *, frame: Optional[FrameTarget] = None, return_by_value: bool = True,
                          await_promise: bool = True, timeout: float = 10.0,
                          session_id: Optional[str] = None) -> dict[str, Any]:
-        """Evaluate ``expression`` in the page's Runtime context over the live WS.
+        """Evaluate ``expression`` in the page's Runtime context (or in ``frame``) over the live WS.
         Returns ``{"ok": True, "result", "result_type", "document"}`` or ``{"ok": False, "error"}``;
         ``document`` names the top-level document the script was sent to (see ``insert_text``).
+        ``frame`` (from ``focus_page``) runs the script in that frame's execution context, which may sit
+        in a cross-origin iframe's own session; ``session_id`` still pins the page session it belongs to.
         ``return_by_value=True`` JSON-serializes the result (DevTools-console
         semantics); non-serializable objects come back as a description string.
 
@@ -248,12 +259,16 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             # The document count is read on the loop BEFORE the script is sent: a navigation whose
             # event lands later (before or after the script ran) moves the count past it.
             document = self._document_of(session_id)
-            return await self._cdp("Runtime.evaluate", params, session_id=session_id, timeout=timeout), document
+            # A frame in a cross-site iframe has its own (OOPIF) session; its context id is only valid there.
+            target_session = frame.session_id if frame else session_id
+            return await self._cdp("Runtime.evaluate", params, session_id=target_session, timeout=timeout), document
 
         def _run_eval(by_value: bool) -> tuple[dict[str, Any], int]:
             # userGesture: clipboard / fullscreen APIs need user activation.
             params = {"expression": expression, "returnByValue": by_value,
                       "awaitPromise": await_promise, "userGesture": True}
+            if frame:
+                params["contextId"] = frame.context_id
             return _schedule(_eval(params), loop, timeout=timeout + 1)
 
         try:
@@ -361,64 +376,115 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
 
     def focus_page(self, origin: str | tuple[str, ...], *, accept: Optional[str] = None,
                    timeout: float = 10.0) -> dict[str, Any]:
-        """Re-attach the supervisor's page session to an open page target on ``origin``
-        (``scheme://host[:port]``, or a tuple of them for an item saved for several sites). The
-        initial attach picks the FIRST page target, but tools that open their own tabs (browser_exec)
-        put the login form somewhere else. With ``accept`` (a JS expression) the first matching tab
-        where it evaluates truthy wins, so a login and a checkout tab on one site resolve to the right
-        one. When the tab browser_exec drives (``set_driven_target``) is on one of the origins it is the
-        only candidate, probe or not: on a shared CDP browser another matching tab can be another
-        session's or a stale one, and that holds across all the origins at once (a tab on the first
-        saved site never outranks the driven tab on the second). Returns
-        ``{"ok": True, "url", "session_id"}`` (the session it attached, for the caller to pin) or
-        ``{"ok": False, "error"}``; on failure the previous session stays."""
+        """Re-attach the supervisor's page session to the open tab holding a frame on ``origin``
+        (``scheme://host[:port]``, or a tuple of them for an item saved for several sites; ``""`` = any
+        http(s) origin). The initial attach picks the FIRST page target, but tools that open their own
+        tabs (browser_exec) put the login form somewhere else, and the form may sit in a cross-origin
+        iframe. Tabs are ranked from target metadata (``_candidate_pages``) and each is probed under its
+        own ``timeout``, so a stalled tab is skipped. Each frame of a probed tab, in-process (same-site)
+        or OOPIF (cross-site), is a candidate; with ``accept`` (a JS expression) the first frame on one of
+        the origins where it evaluates truthy wins. When the tab browser_exec drives
+        (``set_driven_target``) is a candidate it is the only one, probe or not: on a shared CDP browser
+        another matching tab can be another session's or a stale one. Returns
+        ``{"ok": True, "url", "session_id", "frame"}`` (the page session it attached, for the caller to
+        pin, and the matched frame's ``FrameTarget``) or ``{"ok": False, "error"}``; on failure the
+        previous session stays."""
         wanted = (origin,) if isinstance(origin, str) else tuple(origin)
         loop = self._loop
         if loop is None or not loop.is_running():
             return _fail("supervisor loop is not running")
 
-        async def _attach(target_id: str) -> str:
-            attach = await self._cdp("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=timeout)
-            sid = attach["result"]["sessionId"]
+        async def _resolve(sid: str, frame_id: str, url: str, probe: Optional[str],
+                           is_top: bool) -> Optional[FrameTarget]:
+            from agent.vault_store import normalize_origin
+            try:
+                # origin="" = any http(s) page (used to FIND the login tab before its origin is known)
+                if not url.startswith(("http://", "https://")) or ("" not in wanted and normalize_origin(url) not in wanted):
+                    return None
+            except Exception:
+                return None
+            target = await self._frame_context(sid, frame_id, timeout=timeout, is_top=is_top)
+            if not probe:
+                return target
+            probed = await self._cdp("Runtime.evaluate", {"expression": probe, "returnByValue": True,
+                                                          "contextId": target.context_id},
+                                     session_id=sid, timeout=timeout)
+            return target if probed.get("result", {}).get("result", {}).get("value") else None
+
+        async def _search(sid: str, probe: Optional[str]) -> Optional[tuple[str, FrameTarget]]:
             await self._enable_page_domains(sid, timeout=timeout)
             await self._install_dialog_bridge(sid)
-            return sid
+            # setAutoAttach (in _enable_page_domains) reports the tab's existing OOPIFs before it returns.
+            for frame_sid in [sid] + [s for s, _ in self.oopif_sessions(sid)]:
+                for i, (frame_id, url) in enumerate(await self._local_frames(frame_sid, timeout=timeout)):
+                    if target := await _resolve(frame_sid, frame_id, url, probe, frame_sid == sid and i == 0):
+                        return url, target
+            return None
 
-        async def _focus() -> dict[str, Any]:
+        async def _top_document(sid: str, url: str, probe: Optional[str]) -> bool:
+            # Upstream's whole-tab check, kept for a tab whose frames could not be listed (or whose form has
+            # not rendered yet in the driven tab): the tab URL is on an origin and the probe passes there.
             from agent.vault_store import normalize_origin
-            targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
-            candidates = []
-            for t in targets:
-                url = str(t.get("url") or "")
+            try:
+                if not url.startswith(("http://", "https://")) or ("" not in wanted and normalize_origin(url) not in wanted):
+                    return False
+            except Exception:
+                return False
+            if not probe:
+                return True
+            probed = await self._cdp("Runtime.evaluate", {"expression": probe, "returnByValue": True},
+                                     session_id=sid, timeout=timeout)
+            return bool(probed.get("result", {}).get("result", {}).get("value"))
+
+        async def _focus(candidates: list[str], probe: Optional[str]) -> dict[str, Any]:
+            for target_id in candidates:
                 try:
-                    # origin="" = any http(s) page (used to FIND the login tab before its origin is known)
-                    if t.get("type") == "page" and url.startswith(("http://", "https://")) \
-                            and ("" in wanted or normalize_origin(url) in wanted):
-                        candidates.append((t["targetId"], url))
-                except Exception:
+                    attach = await self._cdp("Target.attachToTarget", {"targetId": target_id, "flatten": True},
+                                             timeout=timeout)
+                except Exception as exc:  # closed since Target.getTargets
+                    logger.debug("focus_page: attach to %s failed: %s", target_id[:16], exc)
                     continue
+                sid = attach["result"]["sessionId"]
+                # A background tab may never answer a renderer command: bound it and move on. wait_for
+                # cancels the probe, so a late answer from that tab cannot take the page session.
+                found = top = None
+                try:
+                    found = await asyncio.wait_for(_search(sid, probe), timeout)
+                except Exception as exc:
+                    logger.debug("focus_page: no frame search in tab %s: %s", target_id[:16], exc)
+                if not found:
+                    try:
+                        top = await asyncio.wait_for(_top_document(sid, urls.get(target_id, ""), probe), timeout)
+                    except Exception as exc:
+                        logger.debug("focus_page: skipped tab %s: %s", target_id[:16], exc)
+                if found or top:
+                    with self._state_lock:
+                        self._page_session_id = sid
+                    if found:
+                        return {"ok": True, "url": found[0], "session_id": sid, "frame": found[1]}
+                    return {"ok": True, "url": urls.get(target_id, ""), "session_id": sid}
+                with contextlib.suppress(Exception):
+                    await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
+            return _fail(f"no open page on {', '.join(o for o in wanted if o) or 'any site'}"
+                         + (" with the expected form" if accept and candidates else ""))
+
+        try:
+            targets = _schedule(self._cdp("Target.getTargets", timeout=timeout), loop, timeout=timeout + 1)
+            infos = targets.get("result", {}).get("targetInfos", [])
+            urls = {t.get("targetId"): str(t.get("url") or "") for t in infos}
+            # Rank per saved origin, in the item's order, without repeating a tab.
+            candidates: list[str] = []
+            for one in ("",) if "" in wanted else wanted:
+                candidates += [t for t in self._candidate_pages(infos, one) if t not in candidates]
             with self._state_lock:
                 driven = self._driven_target_id
             probe = accept
-            if own := [c for c in candidates if c[0] == driven]:
+            if driven in candidates:
                 # Focus our own tab even before its form renders (the fill then finds no field) rather
                 # than let the probe fall through to another session's tab on the same origin.
-                candidates, probe = own, None
-            for target_id, url in candidates:
-                sid = await _attach(target_id)
-                if probe:
-                    probed = await self._cdp("Runtime.evaluate", {"expression": probe, "returnByValue": True},
-                                             session_id=sid, timeout=timeout)
-                    if not probed.get("result", {}).get("result", {}).get("value"):
-                        await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
-                        continue
-                with self._state_lock:
-                    self._page_session_id = sid
-                return {"ok": True, "url": url, "session_id": sid}
-            return _fail(f"no open page on {', '.join(o for o in wanted if o) or 'any site'}" + (" with the expected form" if accept and candidates else ""))
-
-        try:
-            return _schedule(_focus(), loop, timeout=timeout + 1)
+                candidates, probe = [driven], None
+            # Attach, search and detach are each bounded by ``timeout`` per candidate.
+            return _schedule(_focus(candidates, probe), loop, timeout=3 * timeout * max(len(candidates), 1) + 1)
         except Exception as exc:
             return _err(exc)
 
@@ -546,14 +612,23 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             backoff = min(backoff * 2, 10.0)
 
     async def _attach_initial_page(self) -> None:
-        """Find (or create) a page target, attach flattened, enable domains, install dialog bridge."""
+        """Find (or create) a page target, attach flattened, enable domains, install dialog bridge. The setup is
+        awaited up to ``INITIAL_PAGE_SETUP_TIMEOUT_S``; a stalled background tab must not fail ``start()``."""
         targets = (await self._cdp("Target.getTargets")).get("result", {}).get("targetInfos", [])
         page_target = next((t for t in targets if t.get("type") == "page"), None)
         if page_target is None:
             page_target = (await self._cdp("Target.createTarget", {"url": "about:blank"}))["result"]
         attach = await self._cdp("Target.attachToTarget", {"targetId": page_target["targetId"], "flatten": True})
         self._page_session_id = sid = attach["result"]["sessionId"]
-        await self._enable_page_domains(sid, timeout=10.0)
+        setup = asyncio.ensure_future(self._setup_initial_page(sid))
+        done, _ = await asyncio.wait({setup}, timeout=INITIAL_PAGE_SETUP_TIMEOUT_S)
+        if setup in done:
+            setup.result()  # a live page is ready only once set up; a setup error fails start
+        else:
+            setup.add_done_callback(_log_late_setup)
+
+    async def _setup_initial_page(self, sid: str) -> None:
+        await self._enable_page_domains(sid, timeout=None)
         await self._install_dialog_bridge(sid)
 
     async def _cdp(self, method: str, params: Optional[dict[str, Any]] = None, *,

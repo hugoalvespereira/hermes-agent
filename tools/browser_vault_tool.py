@@ -7,11 +7,12 @@ paid per request) and available wherever a browser is. Its actions:
 - ``list``  → handles + metadata (for logins this includes the
   identifier — it is NOT a secret; ``fill`` types it with the password). Passwords are
   never returned.
-- ``fill``  → server-side fill of the CURRENT page from a vault
+- ``fill``  → server-side fill of the frame that holds the form from a vault
   handle: the password field for logins, card fields for payment items (after
   the user confirms), address fields for address items. The secret is
-  resolved locally, the page origin must EXACTLY match the item's bound
-  origin (pre-checked AND re-asserted synchronously inside the fill script),
+  resolved locally, that frame's origin must EXACTLY match the item's bound
+  origin (pre-checked AND re-asserted synchronously inside the fill script,
+  both in the same frame — a cross-origin iframe is checked on its own),
   the field is chosen by the ported login-control classifier, injection runs
   exclusively over the supervisor CDP WebSocket (never argv) — or, for a plugin browser with no CDP
   endpoint, through its registered ``BrowserPageBackend`` (Camofox's REST evaluate) — and the tool
@@ -38,10 +39,13 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, TYPE_CHECKING
 
 from agent.vault_store import normalize_origin
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
+
+if TYPE_CHECKING:
+    from browser.supervisor_frames import FrameTarget
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +98,7 @@ class _Pin:
 
     page: Any
     session: Optional[str]
+    frame: Optional[FrameTarget] = None  # the frame holding the form (may be a cross-origin iframe)
 
 
 # The channel the running fill or enter_code validated. Every script of it goes there: the
@@ -152,6 +157,7 @@ class _CheckedPage:
     origin: str
     session: Optional[str] = None
     page: Any = None
+    frame: Optional[FrameTarget] = None
 
 
 def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
@@ -196,7 +202,7 @@ def _pinned_page_session(task_id: str, checked: _CheckedPage) -> Iterator[Option
     """
     page = _page_backend(task_id)
     moved = page is not checked.page or (page is None and not _holds_checked_session(task_id, checked.session))
-    token = _fill_pin.set(_Pin(checked.page, checked.session))
+    token = _fill_pin.set(_Pin(checked.page, checked.session, checked.frame))
     try:
         yield dict(_MOVED) if moved else None
     finally:
@@ -204,26 +210,32 @@ def _pinned_page_session(task_id: str, checked: _CheckedPage) -> Iterator[Option
 
 
 def _eval_channel(task_id: str) -> tuple[Any, Optional[str], Optional[dict[str, Any]]]:
+    page, session, refusal, _frame = _eval_channel_frame(task_id)
+    return page, session, refusal
+
+
+def _eval_channel_frame(task_id: str) -> tuple[Any, Optional[str], Optional[dict[str, Any]], Optional[FrameTarget]]:
     """``(page backend or None for CDP, CDP session to pin, refusal)`` for the next script. Inside a
     pinned block the channel is the checked one; a channel that changed since is refused, so a
     script is never re-routed between the plugin page and the supervisor mid-operation."""
     page = _page_backend(task_id)
     pin = _fill_pin.get()
     if pin is None:
-        return page, None, None
+        return page, None, None, None
     if page is not pin.page:
-        return None, None, dict(_MOVED)
+        return None, None, dict(_MOVED), None
     if page is None and pin.session is None and _ensure_supervisor(task_id) is not None:
         # Checked with no CDP session (no supervisor then, or one mid-reconnect): a script sent with no
         # session would run on whatever tab a supervisor attached since holds.
-        return None, None, dict(_MOVED)
-    return page, pin.session, None
+        return None, None, dict(_MOVED), None
+    return page, pin.session, None, (pin.frame if page is None else None)
 
 
 def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
-    """Evaluate NON-SECRET JS on the current page (inspection, origin reads): on the plugin browser
-    holding the task's page, else over the task's CDP supervisor. Without either the call reports it."""
-    page, session, refusal = _eval_channel(task_id)
+    """Evaluate NON-SECRET JS on the current page (inspection, origin reads), or in ``frame`` (by default
+    the frame the running operation pinned): on the plugin browser holding the task's page, else over the
+    task's CDP supervisor. Without either the call reports it."""
+    page, session, refusal, frame = _eval_channel_frame(task_id)
     if refusal is not None:
         return refusal
     if page is not None:
@@ -232,7 +244,7 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
     if supervisor is None:
         return {"success": False, "error": "no supervised browser session for this task; open the page with "
                                            "browser_exec first"}
-    sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
+    sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, **({"frame": frame} if frame is not None else {}))
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
     return {"success": False, "error": str(sup.get("error") or "evaluate failed")}
@@ -271,9 +283,10 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     the caller gets a typed refusal (``error_type='supervisor_required'``) and
     nothing is written. A plugin browser holding the task's page (no CDP endpoint) carries the
     expression over its own transport instead; see ``agent.browser_page_backend``.
-    Inside a pinned block the script goes only to the checked channel (``_eval_channel``).
+    Inside a pinned block the script goes only to the checked channel (``_eval_channel``), and into the
+    frame that holds the form when the origin check found it in an iframe.
     """
-    page, session, refusal = _eval_channel(task_id)
+    page, session, refusal, frame = _eval_channel_frame(task_id)
     if refusal is not None:
         return refusal
     supervisor = None
@@ -301,7 +314,7 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     if page is not None:
         return _page_eval(page, task_id, expression, secret=True)
     try:
-        sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
+        sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, **({"frame": frame} if frame is not None else {}))
     except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
         logger.debug("vault fill: secret-bearing evaluate raised %s", type(exc).__name__)
         return {"success": False, "error_type": "eval_failed",
@@ -403,6 +416,17 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
     focused = supervisor.focus_page(origins, accept=_TAB_PROBES.get(kind))
     if not focused.get("ok"):
         return None
+    # The origin is read in the matched frame itself: a login form in a cross-origin iframe is bound to
+    # the iframe's origin, not the tab's.
+    frame = focused.get("frame")
+    if frame is not None:
+        token = _fill_pin.set(_Pin(None, focused.get("session_id"), frame))
+        try:
+            origin = _current_page_origin(task_id)
+        finally:
+            _fill_pin.reset(token)
+        if origin:
+            return _CheckedPage(origin, focused.get("session_id"), None, frame)
     if isinstance(origins, str):
         return _CheckedPage(origins or str(focused.get("url") or ""), focused.get("session_id"))
     return _CheckedPage(normalize_origin(str(focused.get("url") or "")), focused.get("session_id"))
@@ -570,8 +594,9 @@ def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> 
     effective_task_id = task_id or "default"
     # The supervisor's default page session is whatever tab it attached to first (on Browser Use that is
     # the daemon's blank tab); the login form lives in the tab with a password field, so focus that one.
-    _focus_bound_origin(effective_task_id, "", "login")
-    origin = _current_page_origin(effective_task_id)
+    focused = _focus_bound_origin(effective_task_id, "", "login")
+    origin = (focused.origin if focused is not None and focused.frame is not None
+              else _current_page_origin(effective_task_id))
     if not origin:
         return json.dumps(_unreadable_page_refusal(
             effective_task_id, "Open the site's login page first; the login is saved for that page's origin."))
@@ -653,8 +678,8 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
                                 "handle so the user is asked.")
             return json.dumps(page)
     else:
-        _focus_bound_origin(effective_task_id, "", "otp")
-        page = _current_page_check(effective_task_id)
+        focused = _focus_bound_origin(effective_task_id, "", "otp")
+        page = focused if focused is not None and focused.frame is not None else _current_page_check(effective_task_id)
         if page is None:
             return json.dumps(_unreadable_page_refusal(effective_task_id, "No page with a code field is open."))
     with _pinned_page_session(effective_task_id, page) as unpinned:
@@ -1223,7 +1248,11 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     supervisor, insert_text, page_backend = _typing_channel(effective_task_id)
     # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
     # inspection stamped (no plugin page backend in front of it).
-    trusted = (bool(callable(insert_text)) and page_backend is None
+    pin = _fill_pin.get()
+    in_top_frame = pin is None or pin.frame is None or pin.frame.is_top
+    # Input.insertText reaches whatever holds focus in the tab; a form in an iframe gets the JS write,
+    # which addresses the stamped control inside that frame.
+    trusted = (bool(callable(insert_text)) and page_backend is None and in_top_frame
                and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
     # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
     # processes it, and a frame inside a closed shadow root (which no page script can see) can take
